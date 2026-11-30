@@ -1,0 +1,1001 @@
+diff --git a/src/modules/ExternalNotificationModule.cpp b/src/modules/ExternalNotificationModule.cpp
+index d94c6aa..2878a45 100644
+--- a/src/modules/ExternalNotificationModule.cpp
++++ b/src/modules/ExternalNotificationModule.cpp
+@@ -192,15 +192,13 @@ void ExternalNotificationModule::setExternalState(uint8_t index, bool on)
+ 
+     switch (index) {
+     case 1:
++#if !MESHTASTIC_EXCLUDE_VIBRATION
+ #ifdef UNPHONE
+         unphone.vibe(on); // the unPhone's vibration motor is on a i2c GPIO expander
+-#endif
+-#ifdef T_DECK_PRO
+-        if (moduleConfig.external_notification.output_vibra == PIN_VIBRATION)
+-            break; // The feedback scheduler owns the onboard motor.
+ #endif
+         if (moduleConfig.external_notification.output_vibra)
+             digitalWrite(moduleConfig.external_notification.output_vibra, on);
++#endif
+         break;
+     case 2:
+         // Only control buzzer pin digitally if not using PWM mode
+@@ -343,12 +341,14 @@ ExternalNotificationModule::ExternalNotificationModule()
+ #endif
+         setExternalState(0, false);
+         externalTurnedOn[0] = 0;
++#if !MESHTASTIC_EXCLUDE_VIBRATION
+         if (moduleConfig.external_notification.output_vibra) {
+             LOG_INFO("Use Pin %i for vibra motor", moduleConfig.external_notification.output_vibra);
+             pinMode(moduleConfig.external_notification.output_vibra, OUTPUT);
+             setExternalState(1, false);
+             externalTurnedOn[1] = 0;
+         }
++#endif
+         if (moduleConfig.external_notification.output_buzzer && canBuzz()) {
+             if (!moduleConfig.external_notification.use_pwm) {
+                 LOG_INFO("Use Pin %i for buzzer", moduleConfig.external_notification.output_buzzer);
+@@ -375,9 +375,9 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
+     const auto *sender = isDmToUs ? nodeDB->getMeshNode(mp.from) : nullptr;
+     const bool dmMuted = sender && (sender->bitfield & NODEINFO_BITFIELD_IS_MUTED_MASK);
+ #ifdef T_DECK_PRO
+-    // The built-in outputs follow the levels selected in Radiacode settings.
++    // The keyboard light also handles direct messages when external notifications are disabled.
+     if (isDmToUs && !dmMuted)
+-        radiacode::feedback::signal(radiacode::feedback::Event::Direct);
++        radiacode::feedback::directMessage();
+ #endif
+     if (moduleConfig.external_notification.enabled) {
+         // Check if the message contains a bell character. Don't do this loop for every pin, just once.
+@@ -411,13 +411,11 @@ ProcessMessage ExternalNotificationModule::handleReceived(const meshtastic_MeshP
+ 
+         // Alert GPIO Vibra when receiving a bell = alertBellVibra: true
+         // Alert GPIO Vibra when receiving a message = alertMessageVibra: true
+-        bool vibraShouldAlert = (moduleConfig.external_notification.alert_bell_vibra && containsBell) ||
+-                                (moduleConfig.external_notification.alert_message_vibra && !is_muted);
+-
+-#ifdef T_DECK_PRO
+-        const bool onboardVibra = moduleConfig.external_notification.output_vibra == PIN_VIBRATION;
+-        if (onboardVibra)
+-            vibraShouldAlert = false;
++#if MESHTASTIC_EXCLUDE_VIBRATION
++        constexpr bool vibraShouldAlert = false;
++#else
++        const bool vibraShouldAlert = (moduleConfig.external_notification.alert_bell_vibra && containsBell) ||
++                                      (moduleConfig.external_notification.alert_message_vibra && !is_muted);
+ #endif
+         // Alert GPIO Buzzer when receiving a bell = alertBellBuzzer: true
+         // Alert GPIO Buzzer when receiving a message = alertMessageBuzzer: true
+diff --git a/src/modules/SerialModule.cpp b/src/modules/SerialModule.cpp
+index cf88874..7a96934 100644
+--- a/src/modules/SerialModule.cpp
++++ b/src/modules/SerialModule.cpp
+@@ -6,9 +6,6 @@
+ #include "RTC.h"
+ #include "Router.h"
+ #include "configuration.h"
+-#ifdef RADIACODE_A7682E_CHIME
+-#include "radiacode/AlertChime.h"
+-#endif
+ #include <Arduino.h>
+ #include <Throttle.h>
+ 
+@@ -159,10 +156,6 @@ int32_t SerialModule::runOnce()
+         return disable();
+ 
+     if (moduleConfig.serial.override_console_serial_port || (moduleConfig.serial.rxd && moduleConfig.serial.txd)) {
+-#ifdef RADIACODE_A7682E_CHIME
+-        if (radiacode::chime::ownsSerial())
+-            return 75;
+-#endif
+         if (firstTime) {
+             // Interface with the serial peripheral from in here.
+             LOG_INFO("Init serial peripheral interface");
+diff --git a/src/radiacode/AlertChime.cpp b/src/radiacode/AlertChime.cpp
+deleted file mode 100644
+index f53dc23..0000000
+--- a/src/radiacode/AlertChime.cpp
++++ /dev/null
+@@ -1,184 +0,0 @@
+-#include "configuration.h"
+-#ifdef RADIACODE_A7682E_CHIME
+-#include "AlertChime.h"
+-#include "AlertChimeData.h"
+-#include "Detector.h"
+-#include "Feedback.h"
+-#include "mesh/NodeDB.h"
+-#include <Arduino.h>
+-#include <atomic>
+-#include <cstdio>
+-#include <cstdlib>
+-#include <cstring>
+-#include <strings.h>
+-
+-namespace radiacode::chime
+-{
+-namespace
+-{
+-std::atomic<bool> claimed{false};
+-TaskHandle_t worker = nullptr;
+-
+-bool eligible(uint32_t alert, uint32_t *waitForFlash = nullptr)
+-{
+-    return doseAlertActive(alert) && !serialReserved() && feedback::doseSoundPending(alert, waitForFlash);
+-}
+-
+-enum class Reply { Ok, Rejected, Timeout, Canceled };
+-enum class Expect { Result, Prompt, End };
+-class Modem {
+-  public:
+-    void notifyAlert(uint32_t alert)
+-    {
+-        pinMode(MODEM_POWER_EN, OUTPUT);
+-        pinMode(MODEM_PWRKEY, OUTPUT);
+-        pinMode(MODEM_DTR, OUTPUT);
+-        digitalWrite(MODEM_DTR, LOW);
+-        digitalWrite(MODEM_PWRKEY, LOW);
+-        digitalWrite(MODEM_POWER_EN, HIGH);
+-        // LILYGO labels TX/RX from the modem end. GNSS stays on Serial1.
+-        Serial2.begin(115200, SERIAL_8N1, MODEM_TX, MODEM_RX);
+-        delay(100);
+-        pulse(50);
+-        bool responsive = false;
+-        for (unsigned i = 0; i < 18 && eligible(alert); ++i) {
+-            if (command("AT", 550) == Reply::Ok) {
+-                responsive = true;
+-                break;
+-            }
+-            if (i == 8 && eligible(alert)) pulse(1000);
+-            delay(60);
+-        }
+-        if (!responsive && eligible(alert)) LOG_WARN("Radiacode chime: modem did not answer");
+-        if (responsive && eligible(alert)) {
+-            const auto route = command("AT+CSDVC=3", 1000);
+-            if (route != Reply::Timeout && eligible(alert))
+-                play(alert);
+-        }
+-        if (responsive && !binaryUncertain) command("AT+CPOF", 6000);
+-        Serial2.end();
+-        digitalWrite(MODEM_PWRKEY, LOW);
+-        digitalWrite(MODEM_POWER_EN, LOW);
+-    }
+-
+-  private:
+-    bool ended = false, binaryUncertain = false;
+-
+-    void pulse(unsigned ms)
+-    {
+-        digitalWrite(MODEM_PWRKEY, HIGH);
+-        delay(ms);
+-        digitalWrite(MODEM_PWRKEY, LOW);
+-    }
+-    Reply wait(Expect expect, uint32_t ms, long *size = nullptr)
+-    {
+-        const uint32_t start = millis();
+-        char line[80];
+-        unsigned len = 0;
+-        while (millis() - start < ms) {
+-            while (Serial2.available()) {
+-                const int c = Serial2.read();
+-                if (c < 0) break;
+-                if (c == '>' && expect == Expect::Prompt) return Reply::Ok;
+-                if (c != '\r' && c != '\n') {
+-                    if (len < sizeof(line) - 1) line[len++] = char(c);
+-                    continue;
+-                }
+-                if (!len) continue;
+-                line[len] = 0;
+-                len = 0;
+-                if (!strcasecmp(line, "CONNECT") && expect == Expect::Prompt) return Reply::Ok;
+-                if (!strcmp(line, "OK") && expect == Expect::Result) return Reply::Ok;
+-                if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10) || !strncmp(line, "+CMS ERROR", 10))
+-                    return Reply::Rejected;
+-                if (size && !strncmp(line, "+FSATTRI:", 9)) *size = strtol(line + 9, nullptr, 10);
+-                if (!strcasecmp(line, "+AUDIOSTATE: audio play stop") || !strcmp(line, "+SIMTONE: 0")) {
+-                    ended = true;
+-                    if (expect == Expect::End) return Reply::Ok;
+-                }
+-            }
+-            delay(5);
+-        }
+-        return Reply::Timeout;
+-    }
+-    Reply command(const char *cmd, uint32_t ms, Expect expect = Expect::Result, long *size = nullptr)
+-    {
+-        while (Serial2.available()) (void)Serial2.read();
+-        Serial2.println(cmd);
+-        return wait(expect, ms, size);
+-    }
+-    bool prepareFallback(uint32_t alert)
+-    {
+-        // Older modem builds use a single fixed clip. A valid cached file needs no write.
+-        if (command("AT+FSCD=C:/", 1200) != Reply::Ok) return false;
+-        long size = -1;
+-        const auto stat = command("AT+FSATTRI=\"rcup26.amr\"", 1200, Expect::Result, &size);
+-        if (stat == Reply::Ok && size == long(sizeof(doseSound))) return true;
+-        if (stat == Reply::Timeout || (stat == Reply::Ok && size < 0) || !eligible(alert)) return false;
+-        if (stat == Reply::Ok && command("AT+FSDEL=\"rcup26.amr\"", 1500) != Reply::Ok) return false;
+-        char cmd[56];
+-        snprintf(cmd, sizeof(cmd), "AT+CFTRANRX=\"C:/rcup26.amr\",%u", unsigned(sizeof(doseSound)));
+-        if (!eligible(alert)) return false;
+-        binaryUncertain = true;
+-        const auto prompt = command(cmd, 2500, Expect::Prompt);
+-        if (prompt == Reply::Rejected) binaryUncertain = false;
+-        if (prompt != Reply::Ok || Serial2.write(doseSound, sizeof(doseSound)) != sizeof(doseSound)) return false;
+-        const auto result = wait(Expect::Result, 2500);
+-        binaryUncertain = result == Reply::Timeout;
+-        return result == Reply::Ok;
+-    }
+-    Reply playWithFlash(uint32_t alert, const char *cmd)
+-    {
+-        uint32_t gap = 0;
+-        if (!eligible(alert, &gap)) return Reply::Canceled;
+-        if (gap) {
+-            delay(gap);
+-            if (!eligible(alert)) return Reply::Canceled;
+-        }
+-        const auto reply = command(cmd, 1200);
+-        if (reply == Reply::Ok && !ended && eligible(alert)) feedback::doseSoundStarted(alert);
+-        return reply;
+-    }
+-    void play(uint32_t alert)
+-    {
+-        // A timeout can mean that the tone already started. Only an explicit refusal permits the fallback.
+-        auto playback = playWithFlash(alert, "AT+SIMTONE=1,880,200,0,200");
+-        if (playback == Reply::Rejected && eligible(alert) && prepareFallback(alert) && eligible(alert))
+-            playback = playWithFlash(alert, "AT+CCMXPLAY=\"C:/rcup26.amr\",0,0");
+-        if (playback == Reply::Ok && !ended) wait(Expect::End, 1200);
+-        if (playback != Reply::Ok && eligible(alert)) LOG_WARN("Radiacode chime: no playback acknowledgement");
+-    }
+-};
+-void run(void *)
+-{
+-    for (;;) {
+-        uint32_t alert = 0;
+-        xTaskNotifyWait(0, UINT32_MAX, &alert, portMAX_DELAY);
+-        if (!eligible(alert)) continue;
+-        claimed.store(true);
+-        if (eligible(alert)) {
+-            Modem modem;
+-            modem.notifyAlert(alert);
+-        }
+-        claimed.store(false);
+-    }
+-}
+-} // namespace
+-
+-bool serialReserved()
+-{
+-    return moduleConfig.serial.enabled &&
+-           (moduleConfig.serial.override_console_serial_port || (moduleConfig.serial.txd && moduleConfig.serial.rxd));
+-}
+-
+-bool ownsSerial() { return claimed.load(); }
+-
+-void request(uint32_t alert)
+-{
+-    if (!eligible(alert)) return;
+-    // The detector worker is the sole producer. Keep only the newest pending dose alert.
+-    if (!worker && xTaskCreate(run, "RC dose chime", 4096, nullptr, 1, &worker) != pdPASS) return;
+-    xTaskNotify(worker, alert, eSetValueWithOverwrite);
+-}
+-} // namespace radiacode::chime
+-#endif
+diff --git a/src/radiacode/AlertChime.h b/src/radiacode/AlertChime.h
+deleted file mode 100644
+index 3e0d810..0000000
+--- a/src/radiacode/AlertChime.h
++++ /dev/null
+@@ -1,14 +0,0 @@
+-#pragma once
+-
+-#include <cstdint>
+-
+-namespace radiacode::chime
+-{
+-#ifdef RADIACODE_A7682E_CHIME
+-void request(uint32_t alert);
+-bool ownsSerial();
+-bool serialReserved();
+-#else
+-inline void request(uint32_t) {}
+-#endif
+-} // namespace radiacode::chime
+diff --git a/src/radiacode/AlertChimeData.h b/src/radiacode/AlertChimeData.h
+deleted file mode 100644
+index f372c82..0000000
+--- a/src/radiacode/AlertChimeData.h
++++ /dev/null
+@@ -1,35 +0,0 @@
+-#pragma once
+-
+-#include <cstdint>
+-
+-namespace radiacode::chime
+-{
+-// 880 Hz alert, AMR-NB, 8 kHz mono with a short release.
+-inline constexpr uint8_t doseSound[] = {
+-    0x23, 0x21, 0x41, 0x4d, 0x52, 0x0a, 0x3c, 0xac, 0x56, 0x44, 0x6c, 0x4c, 0x71, 0xe3, 0xe6, 0x67,
+-    0x47, 0x7a, 0xf2, 0x21, 0x33, 0x21, 0xc0, 0x00, 0x00, 0x00, 0xbf, 0xfb, 0x8a, 0xd4, 0x00, 0x00,
+-    0x00, 0x03, 0xfd, 0x37, 0x88, 0x00, 0x3c, 0xa2, 0x4a, 0x38, 0xf0, 0x00, 0x62, 0x71, 0x80, 0x71,
+-    0x53, 0x5b, 0x35, 0x57, 0x57, 0x9d, 0x05, 0x61, 0xad, 0x13, 0x3f, 0x0a, 0x05, 0x7f, 0xc8, 0x06,
+-    0x60, 0xae, 0x59, 0xc3, 0x6e, 0x20, 0x3c, 0xae, 0x56, 0x07, 0xf0, 0x15, 0x35, 0x9f, 0xf0, 0x93,
+-    0x03, 0x0a, 0xe4, 0xe5, 0x70, 0x71, 0xc3, 0xc0, 0x46, 0x9c, 0x9b, 0x4a, 0xe6, 0x97, 0xa7, 0xba,
+-    0x79, 0x02, 0x93, 0xc2, 0x41, 0x60, 0x3c, 0xa2, 0x4b, 0xae, 0xf0, 0x15, 0x31, 0xfb, 0x41, 0xdb,
+-    0x03, 0x1a, 0x64, 0x34, 0xed, 0x65, 0xc3, 0xbf, 0x69, 0x88, 0x82, 0xd3, 0x00, 0x9f, 0xad, 0x73,
+-    0x4d, 0x65, 0xa9, 0xdb, 0x61, 0x00, 0x3c, 0xae, 0x56, 0x41, 0xe8, 0x15, 0x61, 0xbd, 0xc1, 0xd9,
+-    0x03, 0x7a, 0x69, 0xb7, 0x15, 0xc6, 0xef, 0xec, 0xe7, 0xb0, 0x64, 0x8c, 0x52, 0x18, 0xdb, 0xec,
+-    0xce, 0x60, 0x05, 0xea, 0x1c, 0xa0, 0x3c, 0xa2, 0x4a, 0x40, 0xe8, 0x15, 0x31, 0xf9, 0x81, 0xf9,
+-    0x03, 0x7a, 0x00, 0x7e, 0xe4, 0x35, 0xfa, 0x7b, 0xb7, 0xa0, 0x95, 0x58, 0xe5, 0x50, 0xa9, 0x4a,
+-    0x51, 0x64, 0xb4, 0x30, 0x4c, 0x40, 0x3c, 0xae, 0x56, 0x3c, 0xe8, 0x15, 0x61, 0x9f, 0xe1, 0x89,
+-    0x03, 0x7b, 0xef, 0x7d, 0xfd, 0x16, 0x3b, 0xea, 0x31, 0x92, 0x2d, 0x05, 0x0d, 0x72, 0xdb, 0x6b,
+-    0xd0, 0x06, 0xee, 0xc1, 0x1e, 0x20, 0x3c, 0xa2, 0x4b, 0xb5, 0xe8, 0x15, 0x31, 0xfa, 0x50, 0xbf,
+-    0x03, 0x7a, 0x20, 0x8d, 0xd5, 0xc1, 0xd4, 0xd9, 0x4d, 0x93, 0x2a, 0x41, 0x94, 0x10, 0x09, 0x32,
+-    0x8f, 0x0d, 0xba, 0xcf, 0x9c, 0x80, 0x3c, 0xae, 0x57, 0xb5, 0xe8, 0x15, 0x37, 0xf8, 0x04, 0x91,
+-    0x03, 0x7a, 0x14, 0x5a, 0xdb, 0xa0, 0xf7, 0x79, 0x08, 0xfe, 0x3b, 0x9b, 0x46, 0x2a, 0x74, 0xc3,
+-    0x21, 0x70, 0xe7, 0xa7, 0xec, 0xa0, 0x3c, 0xa2, 0x4b, 0xaf, 0x48, 0x1f, 0x99, 0xda, 0x21, 0xdb,
+-    0x81, 0xda, 0x9d, 0x9d, 0xf6, 0x12, 0xfb, 0x8a, 0x41, 0x71, 0xed, 0x65, 0xdd, 0x0b, 0x85, 0x82,
+-    0x25, 0x9a, 0x3d, 0x37, 0x93, 0x90, 0x3c, 0xae, 0x56, 0x62, 0x38, 0x35, 0x49, 0x08, 0x01, 0xd9,
+-    0x26, 0x1a, 0xe0, 0x24, 0x26, 0xca, 0xe7, 0xf6, 0xf9, 0xfd, 0xa5, 0x52, 0xe0, 0x01, 0x50, 0x4d,
+-    0x1a, 0x96, 0x31, 0x22, 0x62, 0x20, 0x3c, 0x54, 0x64, 0x29, 0x46, 0x66, 0x78, 0x60, 0x60, 0x01,
+-    0xe7, 0xea, 0x30, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-};
+-} // namespace radiacode::chime
+diff --git a/src/radiacode/App.cpp b/src/radiacode/App.cpp
+index 9672504..8b0f5db 100644
+--- a/src/radiacode/App.cpp
++++ b/src/radiacode/App.cpp
+@@ -2,9 +2,6 @@
+ #ifdef T_DECK_PRO
+ #include "App.h"
+ #include "Feedback.h"
+-#ifdef RADIACODE_A7682E_CHIME
+-#include "AlertChime.h"
+-#endif
+ #include "Branding.h"
+ #include "Detector.h"
+ #include "MeshBroadcast.h"
+@@ -26,8 +23,8 @@ using graphics::TouchUI::Rect;
+ enum class Page : uint8_t { Menu, MeshSend, Track, Settings, Devices, Feedback, Character, Sensitivity, ChooseCharacter, CharacterStats, ResetProgress };
+ constexpr Page menuPages[] = {Page::MeshSend, Page::Track, Page::Settings};
+ enum Action {
+-    Open = 100, Connect = 200, Send, Channel, AutoSend, Reconnect, Startup, VibroLevel, LightLevel, TestVibro, TestLight,
+-    TrackToggle, Previous, Next, Scan, Home, Apps, LeaveCharacter, ConfirmReset, DoseMode,
++    Open = 100, Connect = 200, Send, Channel, AutoSend, Reconnect, Startup, LightLevel, TestLight,
++    TrackToggle, Previous, Next, Scan, Home, Apps, LeaveCharacter, ConfirmReset, DoseFlash,
+     PickSensitivity = 280, PickDevice = 300, PickCharacter = 340
+ };
+ struct Hit {
+@@ -44,7 +41,7 @@ bool meshFrameReady = false, meshReadingDisplayed = false;
+ int listPage = 0;
+ DetectorDiscovery shownDevices;
+ char uiNote[96] = {};
+-constexpr const char *pageNames[] = {"Radiacode", "Send to mesh", "GPS Track", "Settings", "Devices", "Vibro & Light", "Character", "Sensitivity", "Choose character", "Character stats", "Reset progress?"};
++constexpr const char *pageNames[] = {"Radiacode", "Send to mesh", "GPS Track", "Settings", "Devices", "Keyboard light", "Character", "Sensitivity", "Choose character", "Character stats", "Reset progress?"};
+ 
+ void text(OLEDDisplay *d, int x, int y, const char *label, bool small = true)
+ {
+@@ -294,7 +291,7 @@ void content(OLEDDisplay *d, int x, int y)
+         control(d, x + 8, y + 95, width, 42, "Choose character", Open + int(Page::ChooseCharacter));
+         snprintf(label, sizeof(label), "Sensitivity: %s", profile.name);
+         control(d, x + 8, y + 150, width, 42, label, Open + int(Page::Sensitivity));
+-        control(d, x + 8, y + 205, width, 42, "Vibro & Light", Open + int(Page::Feedback));
++        control(d, x + 8, y + 205, width, 42, "Keyboard light", Open + int(Page::Feedback));
+         break;
+     }
+     case Page::ChooseCharacter:
+@@ -360,26 +357,15 @@ void content(OLEDDisplay *d, int x, int y)
+     }
+     case Page::Feedback: {
+         const char *levels[] = {"Off", "Min", "Max"};
+-        snprintf(label, sizeof(label), "Vibro: %s", levels[int(feedback::level(feedback::Output::Vibro))]);
+-        control(d, x + 8, y + 76, width, 30, label, VibroLevel);
+-        text(d, x + 8, y + 107, "Min: direct messages, track errors, link loss");
+-        text(d, x + 8, y + 120, "Max: also track start, save, link recovery");
+-        snprintf(label, sizeof(label), "Light: %s", levels[int(feedback::level(feedback::Output::Light))]);
+-        control(d, x + 8, y + 136, width, 31, label, LightLevel);
+-        text(d, x + 8, y + 168, "Min: keys 10s, Alt+B  /  Max: also DMs");
+-        const auto output = feedback::doseOutput();
+-        const char *names[] = {"Off", "Keyboard", "Red LED + beep", "Both + beep"};
+-        snprintf(label, sizeof(label), "Dose alert: %s", names[int(output)]);
+-        control(d, x + 8, y + 182, width, 28, label, DoseMode);
+-        pair(d, x, y + 214, "Test vibro", TestVibro, "Test light", TestLight);
+-        const char *hint = output == feedback::DoseOutput::Off ? "Dose alerts muted" : "Two keyboard flashes, no sound";
+-#ifdef RADIACODE_A7682E_CHIME
+-        if (output == feedback::DoseOutput::Modem)
+-            hint = chime::serialReserved() ? "Modem busy: dose output unavailable" : "Red modem LED. Beep after wake-up.";
+-        else if (output == feedback::DoseOutput::Both)
+-            hint = chime::serialReserved() ? "Modem busy: keyboard flashes only" : "Keyboard first, then modem LED and beep";
+-#endif
+-        text(d, x + 8, y + 249, hint);
++        snprintf(label, sizeof(label), "Light: %s", levels[int(feedback::lightLevel())]);
++        control(d, x + 8, y + 83, width, 33, label, LightLevel);
++        text(d, x + 8, y + 119, "Min: keys for 10 s, Alt+B latch");
++        text(d, x + 8, y + 132, "Max: also flash for direct messages");
++        snprintf(label, sizeof(label), "Dose flash: %s", feedback::doseFlashEnabled() ? "On" : "Off");
++        control(d, x + 8, y + 151, width, 33, label, DoseFlash);
++        text(d, x + 8, y + 186, "Two flashes at the Sensitivity threshold");
++        control(d, x + 8, y + 211, width, 32, "Test light", TestLight);
++        text(d, x + 8, y + 249, "2 Light   5 Dose flash   4 Test");
+         break;
+     }
+     case Page::Devices: {
+@@ -476,20 +462,15 @@ void action(int value)
+     case AutoSend:
+         cycleAutoBroadcast();
+         break;
+-    case VibroLevel:
+     case LightLevel:
+-        note(feedback::cycle(value == VibroLevel ? feedback::Output::Vibro : feedback::Output::Light) ? "" : "Setting not saved");
++        note(feedback::cycleLightLevel() ? "" : "Setting not saved");
+         break;
+-    case DoseMode:
+-        note(feedback::cycleDoseOutput() ? "" : "Setting not saved");
++    case DoseFlash:
++        note(feedback::toggleDoseFlash() ? "" : "Setting not saved");
+         break;
+-    case TestVibro:
+-    case TestLight: {
+-        const bool motor = value == TestVibro;
+-        const bool started = feedback::test(motor ? feedback::Output::Vibro : feedback::Output::Light);
+-        note(!started ? "Feedback unavailable" : motor ? "Vibro test: one long pulse" : "Light test: two slow flashes");
++    case TestLight:
++        note(feedback::testLight() ? "Light test: two slow flashes" : "Keyboard light unavailable");
+         break;
+-    }
+     case Reconnect:
+         setAutoReconnect(!autoReconnectEnabled());
+         break;
+@@ -622,10 +603,12 @@ bool handleInput(OLEDDisplay *display, const InputEvent &event)
+         action(PickCharacter + key - '1');
+     else if (page == Page::Sensitivity && key >= '1' && key <= '4')
+         action(PickSensitivity + key - '1');
+-    else if (page == Page::Feedback && key >= '1' && key <= '5') {
+-        const int actions[] = {VibroLevel, LightLevel, TestVibro, TestLight, DoseMode};
+-        action(actions[key - '1']);
+-    }
++    else if (page == Page::Feedback && key == '2')
++        action(LightLevel);
++    else if (page == Page::Feedback && key == '4')
++        action(TestLight);
++    else if (page == Page::Feedback && key == '5')
++        action(DoseFlash);
+     else if (page == Page::Character || page == Page::ChooseCharacter || page == Page::CharacterStats || page == Page::Sensitivity || page == Page::Feedback) {
+         if (key == 'h')
+             action(Home);
+diff --git a/src/radiacode/Branding.h b/src/radiacode/Branding.h
+index cd9c0e2..bab70db 100644
+--- a/src/radiacode/Branding.h
++++ b/src/radiacode/Branding.h
+@@ -4,6 +4,6 @@
+ 
+ namespace radiacode
+ {
+-inline constexpr char firmwareLabel[] = "v" xstr(APP_VERSION_SHORT) "-r28";
++inline constexpr char firmwareLabel[] = "v" xstr(APP_VERSION_SHORT) "-r29";
+ inline constexpr char firmwareName[] = "Radiacode \xc3\x97 Meshtastic";
+ } // namespace radiacode
+diff --git a/src/radiacode/Detector.cpp b/src/radiacode/Detector.cpp
+index ccc8ee3..75579bb 100644
+--- a/src/radiacode/Detector.cpp
++++ b/src/radiacode/Detector.cpp
+@@ -31,7 +31,6 @@ std::atomic<bool> scanRequested{false}, saveRequested{false}, stateDirty{true},
+ std::atomic<uint32_t> generation{0};
+ portMUX_TYPE stateLock = portMUX_INITIALIZER_UNLOCKED;
+ Reading latest;
+-uint32_t alertSequence = 0, activeAlert = 0;
+ avatar::Sensitivity sensitivity = avatar::Sensitivity::High;
+ avatar::History avatarHistory;
+ DetectorDevice selected;
+@@ -91,7 +90,7 @@ void publish(const Reading &value, uint32_t token)
+     const int64_t observedAtUs = esp_timer_get_time();
+     const uint8_t owner = fresh ? care::selectedId() : UINT8_MAX;
+     bool newMeasurement = false;
+-    uint32_t triggered = 0;
++    bool triggered = false;
+     portENTER_CRITICAL(&stateLock);
+     if (generation == token) {
+         const bool changedDevice = std::strcmp(latest.serial, value.serial) || std::strcmp(latest.address, value.address);
+@@ -100,21 +99,13 @@ void publish(const Reading &value, uint32_t token)
+         if (newStream || value.link != Link::Connected || !value.receivedAt) {
+             stage = avatar::Stage::Calm;
+             avatarHistory.reset(stage);
+-            activeAlert = 0;
+         }
+         if (fresh && (newStream || value.receivedAt != latest.receivedAt)) {
+             newMeasurement = true;
+-            if (!latest.fresh(now)) {
++            if (!latest.fresh(now))
+                 avatarHistory.reset(stage);
+-                activeAlert = 0;
+-            }
+             const auto next = avatarHistory.observe(avatar::classify(value.doseRateUSvH, sensitivity, value.serial));
+-            if (next < avatar::Stage::WideEyed) {
+-                activeAlert = 0;
+-            } else if (stage < avatar::Stage::WideEyed) {
+-                if (++alertSequence == 0) ++alertSequence;
+-                activeAlert = triggered = alertSequence;
+-            }
++            triggered = stage < avatar::Stage::WideEyed && next >= avatar::Stage::WideEyed;
+             stage = next;
+         }
+         if (latest.link != value.link || changedDevice || stage != latest.avatarStage)
+@@ -129,7 +120,7 @@ void publish(const Reading &value, uint32_t token)
+     }
+     portEXIT_CRITICAL(&stateLock);
+     if (triggered)
+-        feedback::doseAlert(triggered);
++        feedback::doseAlert();
+     if (newMeasurement)
+         care::recordDoseRate(owner, value.doseRateUSvH, observedAtUs);
+ }
+@@ -569,14 +560,6 @@ Reading reading()
+     return copy;
+ }
+ 
+-bool doseAlertActive(uint32_t alert)
+-{
+-    portENTER_CRITICAL(&stateLock);
+-    const bool live = alert && activeAlert == alert && wanted && latest.fresh(millis());
+-    portEXIT_CRITICAL(&stateLock);
+-    return live;
+-}
+-
+ const char *connectionStatus(const Reading &sample)
+ {
+     switch (sample.link) {
+@@ -654,7 +637,6 @@ bool setAvatarSensitivity(avatar::Sensitivity value)
+         return false;
+     portENTER_CRITICAL(&stateLock);
+     sensitivity = value;
+-    activeAlert = 0;
+     latest.avatarStage = latest.fresh(millis()) ? avatar::classify(latest.doseRateUSvH, sensitivity, latest.serial)
+                                                 : avatar::Stage::Calm;
+     avatarHistory.reset(latest.avatarStage);
+diff --git a/src/radiacode/Detector.h b/src/radiacode/Detector.h
+index 93c1f91..431804c 100644
+--- a/src/radiacode/Detector.h
++++ b/src/radiacode/Detector.h
+@@ -83,7 +83,6 @@ struct DetectorDiscovery {
+ };
+ 
+ Reading reading();
+-bool doseAlertActive(uint32_t alert);
+ const char *connectionStatus(const Reading &sample);
+ inline const char *detectorId(const Reading &sample)
+ {
+diff --git a/src/radiacode/Feedback.cpp b/src/radiacode/Feedback.cpp
+index bc5573e..861372f 100644
+--- a/src/radiacode/Feedback.cpp
++++ b/src/radiacode/Feedback.cpp
+@@ -1,7 +1,6 @@
+ #include "configuration.h"
+ #ifdef T_DECK_PRO
+ #include "Feedback.h"
+-#include "AlertChime.h"
+ #include <Arduino.h>
+ #include <Preferences.h>
+ #include <algorithm>
+@@ -10,15 +9,10 @@ namespace radiacode::feedback
+ {
+ namespace
+ {
+-Level vibro = Level::Min, light = Level::Min;
+-#ifdef RADIACODE_A7682E_CHIME
+-constexpr DoseOutput maxDoseOutput = DoseOutput::Both;
+-#else
+-constexpr DoseOutput maxDoseOutput = DoseOutput::Keyboard;
+-#endif
++Level light = Level::Min;
++bool doseFlashes = true;
+ constexpr char doseKey[] = "dose-output";
+-constexpr uint8_t doseFlashPriority = 1;
+-DoseOutput dose = DoseOutput::Off;
++constexpr uint8_t directFlashPriority = 1, doseFlashPriority = 2;
+ bool pinned = false, typing = false;
+ uint32_t keyAt = 0;
+ TaskHandle_t worker = nullptr;
+@@ -51,8 +45,7 @@ struct Pattern {
+         return on;
+     }
+ };
+-Pattern motor, flash;
+-uint32_t audibleAlert = 0;
++Pattern flash;
+ 
+ // Explicitly drive two visible flashes, including when a key has just lit the keyboard.
+ bool testingLight = false;
+@@ -89,20 +82,13 @@ void run(void *)
+         typing = typing && age < 10000;
+         if (typing)
+             wait = 10000 - age;
+-        const bool buzz = motor.sample(now, wait);
+         const bool lit = keyboardLight(now, wait);
+         portEXIT_CRITICAL(&guard);
+-        digitalWrite(PIN_VIBRATION, buzz);
+         digitalWrite(KB_BL_PIN, lit);
+         ulTaskNotifyTake(pdTRUE, wait == UINT32_MAX ? portMAX_DELAY : std::max<TickType_t>(1, pdMS_TO_TICKS(wait)));
+     }
+ }
+ 
+-Level loadLevel(Preferences &prefs, const char *key)
+-{
+-    const uint8_t raw = prefs.getUChar(key, uint8_t(Level::Min));
+-    return raw <= uint8_t(Level::Max) ? Level(raw) : Level::Min;
+-}
+ } // namespace
+ 
+ void begin()
+@@ -111,120 +97,72 @@ void begin()
+         return;
+     Preferences prefs;
+     if (prefs.begin("rc-feedback", true)) {
+-        vibro = loadLevel(prefs, "vibro");
+-        light = loadLevel(prefs, "light");
+-        const auto saved = prefs.getUChar(doseKey, UINT8_MAX);
+-        dose = saved <= uint8_t(maxDoseOutput) ? DoseOutput(saved)
+-                                               : (light == Level::Max ? maxDoseOutput : DoseOutput::Off);
++        const uint8_t savedLight = prefs.getUChar("light", UINT8_MAX);
++        light = savedLight <= uint8_t(Level::Max) ? Level(savedLight) : Level::Min;
++        const uint8_t savedDose = prefs.getUChar(doseKey, UINT8_MAX);
++        // r28 used 0 for off and 1 through 3 for the enabled notification routes.
++        if (savedDose <= 3)
++            doseFlashes = savedDose != 0;
++        else
++            doseFlashes = savedLight > uint8_t(Level::Max) || light == Level::Max;
+         prefs.end();
+     }
+-    pinMode(PIN_VIBRATION, OUTPUT);
+     pinMode(KB_BL_PIN, OUTPUT);
+-    digitalWrite(PIN_VIBRATION, LOW);
+     digitalWrite(KB_BL_PIN, LOW);
+-    worker = xTaskCreateStatic(run, "RC feedback", sizeof(workerStack), nullptr, 2, workerStack, &workerState);
++    worker = xTaskCreateStatic(run, "RC keyboard light", sizeof(workerStack), nullptr, 2, workerStack, &workerState);
+     if (!worker)
+-        LOG_ERROR("RC feedback task could not start");
++        LOG_ERROR("RC keyboard light task could not start");
+ }
+ 
+-bool test(Output output)
++bool testLight()
+ {
+     if (!worker)
+         return false;
+     portENTER_CRITICAL(&guard);
+-    if (output == Output::Vibro)
+-        motor.play(millis(), 550, 1, 4);
+-    else {
+-        audibleAlert = 0;
+-        testingLight = true;
+-        testStarted = millis();
+-    }
++    testingLight = true;
++    testStarted = millis();
+     portEXIT_CRITICAL(&guard);
+     wake();
+     return true;
+ }
+ 
+-void signal(Event event)
++void directMessage()
+ {
+     portENTER_CRITICAL(&guard);
+-    const uint32_t now = millis();
+-    if (vibro != Level::Off) {
+-        switch (event) {
+-        case Event::Direct: motor.play(now, 100, 2, 2); break;
+-        case Event::WriteFailed:
+-        case Event::LinkLost: motor.play(now, 420, 1, 3); break;
+-        case Event::TrackSaved:
+-        case Event::TrackStarted:
+-        case Event::LinkRestored:
+-            if (vibro == Level::Max)
+-                motor.play(now, 100, event == Event::TrackSaved ? 2 : 1, 1);
+-            break;
+-        }
+-    }
+-    if (light == Level::Max && event == Event::Direct)
+-        flash.play(now, 180, 1, 2);
++    if (light == Level::Max)
++        flash.play(millis(), 180, 1, directFlashPriority);
+     portEXIT_CRITICAL(&guard);
+     wake();
+ }
+ 
+-DoseOutput doseOutput()
++bool doseFlashEnabled()
+ {
+     portENTER_CRITICAL(&guard);
+-    const auto value = dose;
++    const bool enabled = doseFlashes;
+     portEXIT_CRITICAL(&guard);
+-    return value;
++    return enabled;
+ }
+ 
+-bool cycleDoseOutput()
++bool toggleDoseFlash()
+ {
+-    const auto next = DoseOutput((uint8_t(doseOutput()) + 1) % (uint8_t(maxDoseOutput) + 1));
++    const bool next = !doseFlashEnabled();
+     Preferences prefs;
+-    if (!prefs.begin("rc-feedback", false) || prefs.putUChar(doseKey, uint8_t(next)) != 1)
++    if (!prefs.begin("rc-feedback", false) || prefs.putUChar(doseKey, next ? 1 : 0) != 1)
+         return false;
+     portENTER_CRITICAL(&guard);
+-    dose = next;
+-    audibleAlert = 0;
+-    if (flash.priority == doseFlashPriority) flash = {};
++    doseFlashes = next;
++    if (!next && flash.priority == doseFlashPriority)
++        flash = {};
+     portEXIT_CRITICAL(&guard);
+     wake();
+     return true;
+ }
+ 
+-void doseAlert(uint32_t alert)
+-{
+-    portENTER_CRITICAL(&guard);
+-    const bool keyboard = worker && (dose == DoseOutput::Keyboard || dose == DoseOutput::Both);
+-    const bool sound = worker && (dose == DoseOutput::Modem || dose == DoseOutput::Both) && !testingLight;
+-    if (keyboard) flash.play(millis(), 240, 2, doseFlashPriority, 220);
+-    audibleAlert = sound ? alert : 0;
+-    portEXIT_CRITICAL(&guard);
+-    if (keyboard) wake();
+-    if (sound) chime::request(alert);
+-}
+-
+-bool doseSoundPending(uint32_t alert, uint32_t *waitForFlash)
++void doseAlert()
+ {
+     portENTER_CRITICAL(&guard);
+-    const bool pending = alert && alert == audibleAlert;
+-    if (waitForFlash) {
+-        uint32_t next = UINT32_MAX;
+-        const bool flashing = pending && dose == DoseOutput::Both && flash.sample(millis(), next);
+-        *waitForFlash = pending && !flashing && next != UINT32_MAX ? next : 0;
+-    }
+-    portEXIT_CRITICAL(&guard);
+-    return pending;
+-}
+-
+-void doseSoundStarted(uint32_t alert)
+-{
+-    portENTER_CRITICAL(&guard);
+-    if (alert && alert == audibleAlert) {
+-        uint32_t next = UINT32_MAX;
+-        // Keep the original flashes. A cold modem may only acknowledge playback after both have finished.
+-        if (dose == DoseOutput::Both && !flash.sample(millis(), next) && next == UINT32_MAX)
+-            flash.play(millis(), 200, 1, doseFlashPriority);
+-        audibleAlert = 0;
+-    }
++    if (doseFlashes)
++        flash.play(millis(), 240, 2, doseFlashPriority, 220);
+     portEXIT_CRITICAL(&guard);
+     wake();
+ }
+@@ -258,45 +196,36 @@ void setManualLight(bool on)
+     wake();
+ }
+ 
+-Level level(Output out)
++Level lightLevel()
+ {
+     portENTER_CRITICAL(&guard);
+-    const auto value = out == Output::Vibro ? vibro : light;
++    const Level value = light;
+     portEXIT_CRITICAL(&guard);
+     return value;
+ }
+ 
+-bool setLevel(Output out, Level next)
++bool cycleLightLevel()
+ {
++    const auto next = Level((uint8_t(lightLevel()) + 1) % 3);
+     Preferences prefs;
+     if (!prefs.begin("rc-feedback", false))
+         return false;
+-    // Pin the pre-r28 alert preference before changing the Light level it was derived from.
+-    if (out == Output::Light && prefs.getUChar(doseKey, UINT8_MAX) > uint8_t(maxDoseOutput) &&
+-        prefs.putUChar(doseKey, uint8_t(doseOutput())) != 1)
++    // Older releases without a saved dose preference derived it from the key light level.
++    if (prefs.getUChar(doseKey, UINT8_MAX) > 3 && prefs.putUChar(doseKey, doseFlashEnabled() ? 1 : 0) != 1)
+         return false;
+-    if (prefs.putUChar(out == Output::Vibro ? "vibro" : "light", uint8_t(next)) != 1)
++    if (prefs.putUChar("light", uint8_t(next)) != 1)
+         return false;
+     portENTER_CRITICAL(&guard);
+-    if (out == Output::Vibro) {
+-        vibro = next;
+-        motor = {};
+-    } else {
+-        light = next;
+-        if (flash.priority != doseFlashPriority) flash = {};
+-        testingLight = false;
+-        if (next == Level::Off)
+-            pinned = typing = false;
+-    }
++    light = next;
++    if (flash.priority != doseFlashPriority)
++        flash = {};
++    testingLight = false;
++    if (next == Level::Off)
++        pinned = typing = false;
+     portEXIT_CRITICAL(&guard);
+     wake();
+     return true;
+ }
+ 
+-bool cycle(Output out)
+-{
+-    return setLevel(out, Level((uint8_t(level(out)) + 1) % 3));
+-}
+-
+ } // namespace radiacode::feedback
+ #endif
+diff --git a/src/radiacode/Feedback.h b/src/radiacode/Feedback.h
+index 4431b0f..795cae3 100644
+--- a/src/radiacode/Feedback.h
++++ b/src/radiacode/Feedback.h
+@@ -4,23 +4,17 @@
+ 
+ namespace radiacode::feedback
+ {
+-enum class Event { Direct, TrackStarted, TrackSaved, WriteFailed, LinkLost, LinkRestored };
+-enum class Output { Vibro, Light };
+-enum class DoseOutput : uint8_t { Off, Keyboard, Modem, Both };
+ enum class Level : uint8_t { Off, Min, Max };
+ 
+ void begin();
+-void signal(Event event);
+-DoseOutput doseOutput();
+-bool cycleDoseOutput();
+-void doseAlert(uint32_t alert);
+-bool doseSoundPending(uint32_t alert, uint32_t *waitForFlash = nullptr);
+-void doseSoundStarted(uint32_t alert);
+-bool test(Output output);
++void directMessage();
++void doseAlert();
++bool doseFlashEnabled();
++bool toggleDoseFlash();
++bool testLight();
+ void keyPressed();
+ void toggleLight();
+ void setManualLight(bool on);
+-Level level(Output output);
+-bool setLevel(Output output, Level value);
+-bool cycle(Output output);
++Level lightLevel();
++bool cycleLightLevel();
+ } // namespace radiacode::feedback
+diff --git a/src/radiacode/TrackRecorder.cpp b/src/radiacode/TrackRecorder.cpp
+index ea7d9ed..df27b33 100644
+--- a/src/radiacode/TrackRecorder.cpp
++++ b/src/radiacode/TrackRecorder.cpp
+@@ -2,7 +2,6 @@
+ #ifdef T_DECK_PRO
+ #include "TrackRecorder.h"
+ #include "CharacterCare.h"
+-#include "Feedback.h"
+ #include "Storage.h"
+ 
+ #include "Detector.h"
+@@ -152,7 +151,6 @@ void Exporter::fail(const char *stage)
+     closeFile(input);
+     closeFile(output);
+     state.state = TrackState::Idle;
+-    feedback::signal(feedback::Event::WriteFailed);
+     notice("Save failed. U to retry");
+ }
+ 
+@@ -319,7 +317,6 @@ void Exporter::finish()
+     if (writingMarkers || withOwners)
+         state.metres = static_cast<uint32_t>(totalMetres + 0.5);
+     cardCheckedAt = 0;
+-    feedback::signal(feedback::Event::TrackSaved);
+     notice("Saved .rctrk in /tracks");
+     LOG_INFO("Radiacode export saved %lu points", static_cast<unsigned long>(count));
+ }
+@@ -352,24 +349,6 @@ bool ensureTrackDirectory()
+     return mkdir(path, 0775) == 0;
+ }
+ 
+-uint32_t lastLiveAt = 0;
+-bool linkMissing = false;
+-
+-void checkTrackLink()
+-{
+-    const auto sample = reading();
+-    const uint32_t now = millis();
+-    if (sample.fresh(now)) {
+-        if (linkMissing)
+-            feedback::signal(feedback::Event::LinkRestored);
+-        lastLiveAt = sample.receivedAt;
+-        linkMissing = false;
+-    } else if (lastLiveAt && !linkMissing && now - lastLiveAt >= 10000) {
+-        feedback::signal(feedback::Event::LinkLost);
+-        linkMissing = true;
+-    }
+-}
+-
+ void stopTracking()
+ {
+     state.state = TrackState::Idle;
+@@ -475,12 +454,9 @@ void recordFix()
+     const auto owner = care::trackOwner();
+     if (!appendPoint(point, sample.serial, owner)) {
+         stopTracking();
+-        feedback::signal(feedback::Event::WriteFailed);
+         notice("SD write failed. U to recover");
+         return;
+     }
+-    if (!state.points)
+-        feedback::signal(feedback::Event::TrackStarted);
+     lastSampleAt = sample.receivedAt;
+     remember(point, owner);
+ }
+@@ -499,7 +475,6 @@ class RecorderThread : public concurrency::OSThread
+             return 12;
+         }
+         if (state.state == TrackState::Recording) {
+-            checkTrackLink();
+             recordFix();
+             return 200;
+         }
+@@ -586,7 +561,6 @@ void toggleRecording()
+ 
+     refreshCard(true);
+     if (!state.cardReady) {
+-        feedback::signal(feedback::Event::WriteFailed);
+         notice("Insert FAT32 microSD");
+         return;
+     }
+@@ -595,7 +569,6 @@ void toggleRecording()
+         return;
+     }
+     if (!ensureTrackDirectory()) {
+-        feedback::signal(feedback::Event::WriteFailed);
+         notice("Cannot create /tracks");
+         return;
+     }
+@@ -605,8 +578,6 @@ void toggleRecording()
+         return;
+     }
+ 
+-    lastLiveAt = 0;
+-    linkMissing = false;
+     state.state = TrackState::Recording;
+     state.startedAt = millis();
+     state.moving = false;
+@@ -638,7 +609,6 @@ void recoverTrack()
+     openTrack();
+     refreshCard(true);
+     if (!state.cardReady) {
+-        feedback::signal(feedback::Event::WriteFailed);
+         notice("Insert FAT32 microSD");
+         return;
+     }
+diff --git a/variants/esp32s3/t-deck-pro/variant.h b/variants/esp32s3/t-deck-pro/variant.h
+index dd7e7ae..2c35384 100644
+--- a/variants/esp32s3/t-deck-pro/variant.h
++++ b/variants/esp32s3/t-deck-pro/variant.h
+@@ -28,8 +28,7 @@
+ 
+ #define BUTTON_PIN 0
+ 
+-// vibration motor
+-#define PIN_VIBRATION 2
++#define MESHTASTIC_EXCLUDE_VIBRATION 1
+ 
+ // Have SPI interface SD card slot
+ #define HAS_SDCARD
+@@ -92,7 +91,6 @@
+ // Internally the TTGO module hooks the SX1262-DIO2 in to control the TX/RX switch (which is the default for the sx1262interface
+ // code)
+ 
+-#define RADIACODE_A7682E_CHIME 1
+ #define MODEM_POWER_EN 41
+ #define MODEM_PWRKEY 40
+ #define MODEM_RST 9

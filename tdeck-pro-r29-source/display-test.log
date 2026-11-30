@@ -1,0 +1,5 @@
+Home dose row: numeric and unit glyphs fit one baseline in the 103-pixel column, including stale and offline.
+Mesh panel: throttled and presented frames, changing coordinates, dose and UTC agree with the manual send
+Character stats panel: peak value, reset icon, distance and cleared navigation buttons verified
+Portrait panel: pat and timed return match the actual framebuffer with 30 s background refresh
+240x320 status row: production UI, full startup, changes on panel, missing battery, both orientations passed

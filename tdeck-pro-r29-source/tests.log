@@ -1,0 +1,29 @@
+r29 keyboard-only GPIO: dosing, two immediate 240 ms flashes, lit and dark baselines, four r28 modes, old settings, reboot, DM priority, failed NVS writes, wraparound, task failure and isolated diagnostics in Off passed
+Mesh DM routing: keyboard notifications and mute, legacy vibration pins never initialized or driven on the V1.0 target, generic pins and other builds passed
+E-ink: changed frame, throttle retry, no redundant refresh, battery overlay and shared SPI lock passed
+r22 profile: all eight hearts and keyboard, single profile, inert old navigation, scoped reset and return to portrait passed
+r23 home: dose only, send page, portrait count rates, actual frame snapshot, UTC, channel and intervals, no duplicate settings, GPS and Devices controls passed
+r18: eight portrait smiles, touch and space, retrigger/expiry, offline or changing readings, full home model names, detector battery hidden, scoped controls and sole alert setting passed
+r29 UI: keyboard light, touch and key shortcuts, save failure, dose toggle, independent Light and removed motor and modem controls passed
+R3 UI: Home/Apps, mesh reporting, Track, Settings and Devices, status/battery, shortcuts, device picker, command feedback, SD confirm and backspace passed
+Character settings and picker: touch, keyboard, saved boot values, corrupt setting, failed save, home sprites and all 56 portrait states passed
+Character care: independent counters, restart, idempotent visits, midnight, offline time, clock rollback, write retry, corruption, saturation and concurrent pats passed
+r20 character peaks: legacy 8-byte records, separate persistent peaks, restart, rejected selection, failed storage retry and valid zero passed
+r21 character history: r19/r20 migration, live and durable metres, scoped confirmed reset, stale observations and restart passed
+System settings: Apps > Settings > Display Options opens the single saved E-ink refresh control; cycle and write failures passed
+T-Deck Pro keyboard: rapid press/release, consecutive keys and held key verified
+r20 BLE peak attribution: restored active character, distinct fresh samples, duplicate frames, stale or canceled data, valid zero and switching passed
+Sensitivity: dose thresholds, models, real BLE sample history, flash rearm, NVS reload, precision and count units passed
+r29 BLE dose flashes: all four profile crossings, quiet ordinary connections, first high reading, rearm after three lower samples, stale and canceled alerts passed
+Detector: discovery, dedup, selection, serial, NVS restore/corruption, stale/canceled replies, refresh and pinned address passed
+CST328: initialization, coordinates, release and partial packet rejection passed
+CST3530: probe, ack, release, bounds and interrupt gaps passed
+Mesh: decoded chat echo, ownership, ACK correlation, errors, duplicate guard, channels and auto schedule passed
+r23 mesh report: exact displayed snapshot and channel, GPS and RTC timestamps, missing fixes, signed coordinates, 5/15/30 minute schedule, independent GPS leases and delivery states passed
+Chat receipts: overlapping sends, relay then DM ACK, broadcast ACK, NACK, duplicates and persistence passed
+Unread persistence: flash roundtrip, per-thread state and legacy history compatibility passed
+r15 track export: all raw float measurements round-trip from journal through JSON
+BLE rate parser and 168-point journal recovery verified
+r21 GPS distance: committed fixes, character switches, mid-track reset, GPS gap, legacy journal, recovery after partial NVS save, no double counting and second track passed
+SD: 64 GB accounting, mount/write check, confirmation identity, recording/job exclusion, FAT32 parameters and failure reporting passed
+T-Deck: cancel, single send, channel and DM return, queue rejection, no send banner passed

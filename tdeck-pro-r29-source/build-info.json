@@ -1,0 +1,10 @@
+{
+  "revision": "r29",
+  "target": "LILYGO T-Deck Pro V1.0",
+  "base_commit": "54e0d8d0ab2ff56b3a9ce967e53f79e49af560fb",
+  "firmware": "tdeck-pro-v1.0-r29-update.bin",
+  "sha256": "6a447b3b97f9572bc6ef9b79b8939cfe567e6b058a1e7115dffa8fb753f5b85e",
+  "size_bytes": 2390544,
+  "partition_bytes": 2424832,
+  "hardware_tested": false
+}
